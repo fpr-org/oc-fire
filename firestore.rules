@@ -1,0 +1,105 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 0. Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Phase 3: Primitive Definition
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+    function isSignedIn() { return request.auth != null; }
+    function isOwner(userId) { return isSignedIn() && request.auth.uid == userId; }
+
+    // Validation Blueprint for User
+    function isValidUser(data) {
+      return data.keys().hasAll(['email']) && 
+             data.keys().size() >= 1 && data.keys().size() <= 6 &&
+             data.email is string && data.email.size() <= 200 &&
+             (data.get('displayName', '') is string) && (data.get('displayName', '').size() <= 200) &&
+             (data.get('photoURL', '') is string) && (data.get('photoURL', '').size() <= 500) &&
+             (data.get('streakCount', 0) is number) &&
+             (data.get('lastActiveDate', '') is string) && (data.get('lastActiveDate', '').size() <= 50) &&
+             (data.get('gems', 0) is number) &&
+             (data.get('lastClaimedChallengeDay', 0) is number);
+    }
+
+    // Validation Blueprint for Conversion
+    function isValidConversion(data, userId) {
+      return data.keys().hasAll(['userId', 'fromValue', 'fromUnit', 'toValue', 'toUnit', 'timestamp']) &&
+             data.keys().size() == 6 &&
+             data.userId == userId &&
+             data.fromValue is string && data.fromValue.size() <= 100 &&
+             data.fromUnit is string && data.fromUnit.size() <= 50 &&
+             data.toValue is string && data.toValue.size() <= 100 &&
+             data.toUnit is string && data.toUnit.size() <= 50 &&
+             data.timestamp == request.time;
+    }
+
+    // Validation Blueprint for Favorite
+    function isValidFavorite(data, userId) {
+      return data.keys().hasAll(['userId', 'categoryId', 'fromUnit', 'toUnit', 'timestamp']) &&
+             data.keys().size() == 5 &&
+             data.userId == userId &&
+             data.categoryId is string && data.categoryId.size() <= 50 &&
+             data.fromUnit is string && data.fromUnit.size() <= 50 &&
+             data.toUnit is string && data.toUnit.size() <= 50 &&
+             data.timestamp == request.time;
+    }
+
+    // Secure the /users collection
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false; // No list for users collection
+      
+      allow create: if isOwner(userId) && isValidId(userId) && isValidUser(incoming());
+      // For updates, we allow updating profile fields or streak
+      allow update: if isOwner(userId) && isValidId(userId) && isValidUser(incoming()) && (
+                      incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL']) ||
+                      incoming().diff(existing()).affectedKeys().hasOnly(['streakCount', 'lastActiveDate']) ||
+                      incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'streakCount', 'lastActiveDate']) ||
+                      incoming().diff(existing()).affectedKeys().hasOnly(['gems']) ||
+                      incoming().diff(existing()).affectedKeys().hasOnly(['streakCount', 'lastActiveDate', 'gems']) ||
+                      incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'streakCount', 'lastActiveDate', 'gems']) ||
+                      incoming().diff(existing()).affectedKeys().hasOnly(['gems', 'lastClaimedChallengeDay']) ||
+                      incoming().diff(existing()).affectedKeys().hasOnly(['lastClaimedChallengeDay'])
+                    );
+      allow delete: if false; // Only allow deletion via Cloud Functions or Admin SDK
+
+      // Secure the conversions subcollection
+      match /conversions/{conversionId} {
+        // Query Enforcer
+        allow list: if isOwner(userId) && isValidId(userId);
+        
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(conversionId);
+        
+        // Strict Validation during create
+        allow create: if isOwner(userId) && isValidId(userId) && isValidId(conversionId) &&
+                      isValidConversion(incoming(), userId);
+                      
+        allow update: if false; // Conversions are immutable records
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(conversionId);
+      }
+
+      // Secure the favorites subcollection
+      match /favorites/{favoriteId} {
+        // Query Enforcer
+        allow list: if isOwner(userId) && isValidId(userId);
+        
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(favoriteId);
+        
+        // Strict Validation during create
+        allow create: if isOwner(userId) && isValidId(userId) && isValidId(favoriteId) &&
+                      isValidFavorite(incoming(), userId);
+                      
+        allow update: if false; // Favorites are practically immutable, delete and create
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(favoriteId);
+      }
+    }
+  }
+}
